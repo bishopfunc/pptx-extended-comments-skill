@@ -14,6 +14,10 @@ exports.TABLE_MSG = {
     lastRow: '表の最後の行は削除できません。表を削除してください',
     lastCol: '表の最後の列は削除できません。表を削除してください',
     notMerged: '結合したセルではありません',
+    notMergedInRange: '選んだセルに、結合したセルがありません',
+    mergeOne: '結合するには 2 つ以上のセルを選んでください',
+    mergeCrosses: '選んだ範囲の外にはみ出す結合したセルがあります。範囲を広げるか、先にセルの結合を解除してください',
+    badCount: '削除する行（列）の数が正しくありません',
 };
 /** 行・列の識別子（PowerPoint 2016 以降が a:tr / a:gridCol の a:extLst に書く a16:rowId / a16:colId）の名前空間。 */
 const A16 = 'http://schemas.microsoft.com/office/drawing/2014/main';
@@ -47,6 +51,34 @@ function span(tc, name) {
 function checkIndex(n, size) {
     if (!Number.isInteger(n) || n < 0 || n >= size)
         (0, edit_1.reject)(edit_1.MSG.cellNotFound);
+}
+/** セルの範囲が整数で、表の格子の中にあるか。Webview から来た値なので、ここで確かめる（ADR-0019）。 */
+function checkRange(tbl, r) {
+    const ok = [r.row, r.col, r.rowEnd, r.colEnd].every((n) => Number.isInteger(n)) && r.row >= 0 && r.col >= 0 && r.rowEnd >= r.row && r.colEnd >= r.col;
+    if (!ok || r.rowEnd >= rowsOf(tbl).length || r.colEnd >= gridColsOf(tbl).length)
+        (0, edit_1.reject)(edit_1.MSG.cellNotFound);
+}
+/** 行（列）をまとめて消す数。省略したら 1。 */
+function countOf(n) {
+    if (n === undefined)
+        return 1;
+    if (!Number.isInteger(n) || n < 1)
+        (0, edit_1.reject)(exports.TABLE_MSG.badCount);
+    return n;
+}
+/** 範囲 r の中にある、行 row・列 col のセル（a:tc）。 */
+function cellsIn(tbl, r) {
+    const out = [];
+    const rows = rowsOf(tbl);
+    for (let row = r.row; row <= r.rowEnd; row++) {
+        const tcs = (0, xml_1.kidsNamed)(rows[row], 'a:tc');
+        for (let col = r.col; col <= r.colEnd; col++) {
+            const tc = tcs[col];
+            if (tc)
+                out.push({ row, col, tc });
+        }
+    }
+    return out;
 }
 /** 結合の起点のセル（gridSpan / rowSpan が 2 以上）と、その範囲。 */
 function mergeOrigins(tbl) {
@@ -104,15 +136,12 @@ function freshIds(tbl, copy, local) {
         next++;
     }
 }
-/** セルを複製して空にする（結合を外し、a:bodyPr / a:lstStyle / a:tcPr は残す）。 */
-function emptyCellFrom(tc) {
-    const c = tc.cloneNode(true);
-    for (const a of MERGE_ATTRS)
-        c.removeAttribute(a);
-    const tx = (0, xml_1.kid)(c, 'a:txBody');
+/** セルの文字を空にする（a:bodyPr / a:lstStyle / a:tcPr は残し、最初の段落の a:pPr と書式だけの空の段落にする）。 */
+function clearCellText(tc) {
+    const tx = (0, xml_1.kid)(tc, 'a:txBody');
     if (!tx)
-        return c;
-    const doc = c.ownerDocument;
+        return;
+    const doc = tc.ownerDocument;
     const ps = (0, xml_1.kidsNamed)(tx, 'a:p');
     const first = ps[0];
     // 空の段落：最初の段落の a:pPr と、最初のランの a:rPr から作った a:endParaRPr（ランがなければ元の a:endParaRPr）
@@ -131,7 +160,19 @@ function emptyCellFrom(tc) {
         tx.insertBefore(p, extLst);
     else
         tx.appendChild(p);
+}
+/** セルを複製して空にする（結合を外し、a:bodyPr / a:lstStyle / a:tcPr は残す）。 */
+function emptyCellFrom(tc) {
+    const c = tc.cloneNode(true);
+    for (const a of MERGE_ATTRS)
+        c.removeAttribute(a);
+    clearCellText(c);
     return c;
+}
+/** セルに文字（空でない a:t）があるか。 */
+function hasText(tc) {
+    const tx = (0, xml_1.kid)(tc, 'a:txBody');
+    return !!tx && (0, xml_1.descendants)(tx).some((e) => (0, xml_1.is)(e, 'a:t') && (e.textContent ?? '') !== '');
 }
 /** 親の子 ref の前に入れる（ref がなければ a:extLst の前、それもなければ末尾）。 */
 function insertAt(parent, el, ref) {
@@ -196,43 +237,47 @@ function insertTableColumn(txn, op) {
 // ---------------------------------------------------------------------------
 function deleteTableRow(txn, op) {
     const ts = targets(txn, op.elementId);
+    const n = countOf(op.count);
+    const end = op.row + n; // 消す行は op.row〜end - 1
     for (const { tbl } of ts) {
         const rows = rowsOf(tbl);
         checkIndex(op.row, rows.length);
-        if (rows.length <= 1)
+        checkIndex(end - 1, rows.length);
+        if (n >= rows.length)
             (0, edit_1.reject)(exports.TABLE_MSG.lastRow);
-        // 縦の結合（rowSpan の起点か vMerge）にかかる行は消せない。横の結合だけなら行ごと消えるので構わない
-        const inMerge = (0, xml_1.kidsNamed)(rows[op.row], 'a:tc').some((tc) => span(tc, 'rowSpan') > 1 || (0, xml_1.boolAttr)(tc, 'vMerge') === true);
-        if (inMerge || mergeOrigins(tbl).some((m) => m.row < op.row && op.row < m.row + m.rows))
+        // 縦の結合が消す行の境目をまたぐなら消せない。結合が消す行の中に収まるなら一緒に消える。横の結合だけなら行ごと消えるので構わない
+        if (cutsRowMerge(tbl, op.row) || (end < rows.length && cutsRowMerge(tbl, end)))
             (0, edit_1.reject)(exports.TABLE_MSG.deleteRowMerge);
     }
     for (const { frame, tbl } of ts) {
-        const tr = rowsOf(tbl)[op.row];
-        const h = (0, xml_1.numAttr)(tr, 'h') ?? 0;
-        (0, xml_1.remove)(tr);
+        const trs = rowsOf(tbl).slice(op.row, end);
+        const h = trs.reduce((sum, tr) => sum + ((0, xml_1.numAttr)(tr, 'h') ?? 0), 0);
+        for (const tr of trs)
+            (0, xml_1.remove)(tr);
         growFrame(frame, 0, -h);
     }
 }
 function deleteTableColumn(txn, op) {
     const ts = targets(txn, op.elementId);
+    const n = countOf(op.count);
+    const end = op.col + n;
     for (const { tbl } of ts) {
         const cols = gridColsOf(tbl);
         checkIndex(op.col, cols.length);
-        if (cols.length <= 1)
+        checkIndex(end - 1, cols.length);
+        if (n >= cols.length)
             (0, edit_1.reject)(exports.TABLE_MSG.lastCol);
-        const inMerge = rowsOf(tbl).some((tr) => {
-            const tc = (0, xml_1.kidsNamed)(tr, 'a:tc')[op.col];
-            return !!tc && (span(tc, 'gridSpan') > 1 || (0, xml_1.boolAttr)(tc, 'hMerge') === true);
-        });
-        if (inMerge || mergeOrigins(tbl).some((m) => m.col < op.col && op.col < m.col + m.cols))
+        if (cutsColMerge(tbl, op.col) || (end < cols.length && cutsColMerge(tbl, end)))
             (0, edit_1.reject)(exports.TABLE_MSG.deleteColMerge);
     }
     for (const { frame, tbl } of ts) {
-        const gc = gridColsOf(tbl)[op.col];
-        const w = (0, xml_1.numAttr)(gc, 'w') ?? 0;
-        (0, xml_1.remove)(gc);
+        const gcs = gridColsOf(tbl).slice(op.col, end);
+        const w = gcs.reduce((sum, gc) => sum + ((0, xml_1.numAttr)(gc, 'w') ?? 0), 0);
+        for (const gc of gcs)
+            (0, xml_1.remove)(gc);
         for (const tr of rowsOf(tbl))
-            (0, xml_1.remove)((0, xml_1.kidsNamed)(tr, 'a:tc')[op.col]);
+            for (const tc of (0, xml_1.kidsNamed)(tr, 'a:tc').slice(op.col, end))
+                (0, xml_1.remove)(tc);
         growFrame(frame, -w, 0);
     }
 }
@@ -251,23 +296,135 @@ function unmergeTableCell(txn, op) {
             (0, edit_1.reject)(exports.TABLE_MSG.notMerged);
         }
     }
+    // 隠れていたセルを見せる（中身はそのまま。ふつうは空）
+    for (const { tbl } of ts)
+        unmergeIn(tbl, op.row, op.col);
+}
+/** 範囲の中に起点のある結合を、すべて解除する。 */
+function unmergeTableCells(txn, op) {
+    const ts = targets(txn, op.elementId);
+    const inside = (m) => m.row >= op.range.row && m.row <= op.range.rowEnd && m.col >= op.range.col && m.col <= op.range.colEnd;
+    for (const { tbl } of ts)
+        checkRange(tbl, op.range);
+    const origins = ts.map(({ tbl }) => mergeOrigins(tbl).filter(inside));
+    if (!origins.some((o) => o.length))
+        (0, edit_1.reject)(exports.TABLE_MSG.notMergedInRange);
+    // 分岐ごとの表は同じ形なので、最初の表の起点で解除する（ほかの分岐で起点でなければ飛ばす）
+    for (const m of origins.find((o) => o.length) ?? []) {
+        for (const { tbl } of ts) {
+            const tc = (0, xml_1.kidsNamed)(rowsOf(tbl)[m.row], 'a:tc')[m.col];
+            if (!tc || (0, edit_1.isHiddenCell)(tc) || (span(tc, 'gridSpan') === 1 && span(tc, 'rowSpan') === 1))
+                continue;
+            unmergeIn(tbl, m.row, m.col);
+        }
+    }
+}
+/**
+ * 1 つの表で、(row, col) を起点とする結合を解除する。
+ * PowerPoint は 2 行目以降の左端のセルに vMerge と一緒に gridSpan も書く。残すと、見えたセルが横に広がるので、結合の属性はすべて外す。
+ */
+function unmergeIn(tbl, row, col) {
+    const rows = rowsOf(tbl);
+    const tc = (0, xml_1.kidsNamed)(rows[row], 'a:tc')[col];
+    const nRows = span(tc, 'rowSpan');
+    const nCols = span(tc, 'gridSpan');
+    tc.removeAttribute('gridSpan');
+    tc.removeAttribute('rowSpan');
+    for (let r = row; r < Math.min(rows.length, row + nRows); r++) {
+        const tcs = (0, xml_1.kidsNamed)(rows[r], 'a:tc');
+        for (let c = col; c < Math.min(tcs.length, col + nCols); c++) {
+            if (r === row && c === col)
+                continue;
+            for (const a of MERGE_ATTRS)
+                tcs[c].removeAttribute(a);
+        }
+    }
+}
+// ---------------------------------------------------------------------------
+// 結合
+// ---------------------------------------------------------------------------
+/**
+ * 範囲のセルを 1 つに結合する。書き方は PowerPoint と同じ：起点に gridSpan / rowSpan、起点の行のほかのセルに hMerge、
+ * 2 行目以降の左端のセルに vMerge（列が 2 つ以上なら gridSpan も）、それ以外のセルに hMerge と vMerge。
+ * 文字は、結合で消えないように、読む順に左上のセルへ段落としてまとめ、ほかのセルは空にする。
+ */
+function mergeTableCells(txn, op) {
+    const ts = targets(txn, op.elementId);
+    const r = op.range;
     for (const { tbl } of ts) {
-        const rows = rowsOf(tbl);
-        const tc = (0, xml_1.kidsNamed)(rows[op.row], 'a:tc')[op.col];
-        const nRows = span(tc, 'rowSpan');
-        const nCols = span(tc, 'gridSpan');
-        tc.removeAttribute('gridSpan');
-        tc.removeAttribute('rowSpan');
-        // 隠れていたセルを見せる（中身はそのまま。ふつうは空）
-        for (let r = op.row; r < Math.min(rows.length, op.row + nRows); r++) {
-            const tcs = (0, xml_1.kidsNamed)(rows[r], 'a:tc');
-            for (let c = op.col; c < Math.min(tcs.length, op.col + nCols); c++) {
-                if (r === op.row && c === op.col)
-                    continue;
-                tcs[c].removeAttribute('hMerge');
-                tcs[c].removeAttribute('vMerge');
+        checkRange(tbl, r);
+        if (r.row === r.rowEnd && r.col === r.colEnd)
+            (0, edit_1.reject)(exports.TABLE_MSG.mergeOne);
+        // 範囲と一部だけ重なる結合があれば拒否する（範囲の中に収まる結合は、まとめて 1 つにする）
+        for (const m of mergeOrigins(tbl)) {
+            const overlaps = m.row <= r.rowEnd && m.row + m.rows - 1 >= r.row && m.col <= r.colEnd && m.col + m.cols - 1 >= r.col;
+            const inside = m.row >= r.row && m.row + m.rows - 1 <= r.rowEnd && m.col >= r.col && m.col + m.cols - 1 <= r.colEnd;
+            if (overlaps && !inside)
+                (0, edit_1.reject)(exports.TABLE_MSG.mergeCrosses);
+        }
+    }
+    const nRows = r.rowEnd - r.row + 1;
+    const nCols = r.colEnd - r.col + 1;
+    for (const { tbl } of ts) {
+        const cells = cellsIn(tbl, r);
+        const origin = cells.find((c) => c.row === r.row && c.col === r.col)?.tc;
+        if (!origin)
+            (0, edit_1.reject)(edit_1.MSG.cellNotFound);
+        // 見えているセルの文字を、左上のセルの末尾へ段落として移す。左上が空なら、空の段落を残さない
+        const others = cells.filter((c) => c.tc !== origin);
+        const moving = others.filter((c) => !(0, edit_1.isHiddenCell)(c.tc) && hasText(c.tc));
+        if (moving.length) {
+            const tx = (0, edit_1.ensureCellTxBody)(origin);
+            if (!hasText(origin))
+                for (const p of (0, xml_1.kidsNamed)(tx, 'a:p'))
+                    (0, xml_1.remove)(p);
+            const extLst = (0, xml_1.kid)(tx, 'a:extLst');
+            for (const c of moving) {
+                for (const p of (0, xml_1.kidsNamed)((0, xml_1.kid)(c.tc, 'a:txBody'), 'a:p')) {
+                    const copy = p.cloneNode(true);
+                    if (extLst)
+                        tx.insertBefore(copy, extLst);
+                    else
+                        tx.appendChild(copy);
+                }
             }
         }
+        for (const c of others) {
+            clearCellText(c.tc);
+            for (const a of MERGE_ATTRS)
+                c.tc.removeAttribute(a);
+            if (c.row === r.row)
+                (0, xml_1.setAttr)(c.tc, 'hMerge', '1');
+            else {
+                if (c.col === r.col) {
+                    if (nCols > 1)
+                        (0, xml_1.setAttr)(c.tc, 'gridSpan', nCols);
+                }
+                else
+                    (0, xml_1.setAttr)(c.tc, 'hMerge', '1');
+                (0, xml_1.setAttr)(c.tc, 'vMerge', '1');
+            }
+        }
+        for (const a of MERGE_ATTRS)
+            origin.removeAttribute(a);
+        if (nCols > 1)
+            (0, xml_1.setAttr)(origin, 'gridSpan', nCols);
+        if (nRows > 1)
+            (0, xml_1.setAttr)(origin, 'rowSpan', nRows);
+    }
+}
+// ---------------------------------------------------------------------------
+// セルの文字の消去
+// ---------------------------------------------------------------------------
+/** 範囲の見えているセルの文字を消す（セルを選んで Delete。書式、余白、塗りは残す）。 */
+function clearTableCells(txn, op) {
+    const ts = targets(txn, op.elementId);
+    for (const { tbl } of ts)
+        checkRange(tbl, op.range);
+    for (const { tbl } of ts) {
+        for (const c of cellsIn(tbl, op.range))
+            if (!(0, edit_1.isHiddenCell)(c.tc))
+                clearCellText(c.tc);
     }
 }
 function applyTableOp(txn, op) {
@@ -286,6 +443,15 @@ function applyTableOp(txn, op) {
             return { changes: [] };
         case 'unmergeTableCell':
             unmergeTableCell(txn, op);
+            return { changes: [] };
+        case 'unmergeTableCells':
+            unmergeTableCells(txn, op);
+            return { changes: [] };
+        case 'mergeTableCells':
+            mergeTableCells(txn, op);
+            return { changes: [] };
+        case 'clearTableCells':
+            clearTableCells(txn, op);
             return { changes: [] };
         default:
             return undefined;

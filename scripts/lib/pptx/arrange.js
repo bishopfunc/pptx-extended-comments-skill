@@ -211,6 +211,7 @@ function setTextBody(txn, op) {
     const keys = Object.keys(INSET_ATTR).filter((k) => insets[k] !== undefined);
     if (!keys.length && op.anchor === undefined)
         return { changes: [] };
+    const inRange = (0, edit_1.cellRangeFilter)(txn, op.elementIds, op.cells);
     let count = 0;
     for (const id of op.elementIds) {
         const f = (0, edit_1.findElement)(txn, id);
@@ -225,6 +226,8 @@ function setTextBody(txn, op) {
         }
         // 表：セルごとの a:tcPr（a:tc の中で a:txBody の後、a:extLst の前に置く）
         for (const c of (0, edit_1.tableCells)(f.ref.el)) {
+            if (inRange && !inRange(c))
+                continue;
             const tcPr = (0, xml_1.kid)(c.tc, 'a:tcPr') ?? (0, xml_1.insertChildInOrder)(c.tc, (0, xml_1.create)(f.doc, 'a:tcPr'));
             for (const k of keys)
                 (0, xml_1.setAttr)(tcPr, CELL_MARGIN_ATTR[k], Math.round(insets[k]));

@@ -42,7 +42,7 @@ CLI はネットワークに接続せず、ほかのプログラムも実行し�
 | `lib/pptx/slideClipboard.js` | `src/pptx/slideClipboard.ts` | スライドのコピーと貼り付け。 |
 | `lib/pptx/slides.js` | `src/pptx/slides.ts` | スライドの追加・複製・削除・移動、ノート、スキップ、背景、レイアウトの適用。 |
 | `lib/pptx/stripComments.js` | `src/pptx/stripComments.ts` | アップロードする pptx からコメントを取り除く。 |
-| `lib/pptx/tableOps.js` | `src/pptx/tableOps.ts` | 表の行・列の挿入と削除、セルの結合の解除。 |
+| `lib/pptx/tableOps.js` | `src/pptx/tableOps.ts` | 表の行・列の挿入と削除、セルの結合と結合の解除、セルの文字の消去。 |
 | `lib/pptx/tableStyle.js` | `src/pptx/tableStyle.ts` | 表のスタイル（ppt/tableStyles.xml の a:tblStyle と組み込みスタイル）をセルごとに解決する。 |
 | `lib/pptx/templates.js` | `src/pptx/templates.ts` | 新規図形・スライド・ノートマスターの XML 雛形。 |
 | `lib/pptx/theme.js` | `src/pptx/theme.ts` | テーマ色、カラーマップ、色変換、フォント。 |

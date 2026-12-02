@@ -358,6 +358,7 @@ const ORDER_TABLES = {
     'a:br': [['a:rPr']],
     'a:lstStyle': LSTSTYLE_ORDER,
     'a:tc': [['a:txBody'], ['a:tcPr'], ['a:extLst']],
+    'a:tcPr': [['a:lnL'], ['a:lnR'], ['a:lnT'], ['a:lnB'], ['a:lnTlToBr'], ['a:lnBlToTr'], ['a:cell3D'], FILLS, ['a:headers'], ['a:extLst']],
     'p:sp': [['p:nvSpPr'], ['p:spPr'], ['p:style'], ['p:txBody'], ['p:extLst']],
     'p:pic': [['p:nvPicPr'], ['p:blipFill'], ['p:spPr'], ['p:style'], ['p:extLst']],
     'p:cxnSp': [['p:nvCxnSpPr'], ['p:spPr'], ['p:style'], ['p:extLst']],

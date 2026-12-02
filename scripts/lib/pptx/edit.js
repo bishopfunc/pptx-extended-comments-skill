@@ -13,7 +13,9 @@ exports.hexOf = hexOf;
 exports.rPrToEndParaRPr = rPrToEndParaRPr;
 exports.tableCells = tableCells;
 exports.ownTables = ownTables;
+exports.cellRangeFilter = cellRangeFilter;
 exports.isHiddenCell = isHiddenCell;
+exports.ensureCellTxBody = ensureCellTxBody;
 exports.textShapes = textShapes;
 exports.nextMediaPath = nextMediaPath;
 exports.cleanTiming = cleanTiming;
@@ -48,6 +50,7 @@ exports.MSG = {
     noClipboard: '貼り付ける内容がありません',
     cellNotFound: '対象のセルが見つかりません。表が変更された可能性があります',
     hiddenCell: '結合で隠れているセルは編集できません',
+    cellsNeedTable: 'セルの範囲は、表を 1 つだけ選んでいるときに指定できます',
     badImage: '画像の形式に対応していません（png、jpeg、gif のみ）',
     emptyImage: '画像のデータが空です',
     notPicture: 'この要素は画像ではないため、切り抜けません',
@@ -315,6 +318,29 @@ function ownTables(el) {
         .map((b) => ((0, xml_1.is)(b, 'p:graphicFrame') ? (0, xml_1.path)(b, 'a:graphic/a:graphicData/a:tbl') : undefined))
         .filter((t) => !!t);
 }
+/**
+ * 編集操作の cells（セルの範囲）を検査し、範囲の中のセルかを返す関数にする。cells がなければ undefined（すべてのセル）。
+ * 範囲は整数で、表 1 つ（elementIds が 1 つ）の格子の中でなければ拒否する。Webview から来た値なので、ここで確かめる（ADR-0019）。
+ */
+function cellRangeFilter(txn, elementIds, cells) {
+    if (cells === undefined)
+        return undefined;
+    const { row, col, rowEnd, colEnd } = cells;
+    if (![row, col, rowEnd, colEnd].every((n) => Number.isInteger(n)) || row < 0 || col < 0 || rowEnd < row || colEnd < col) {
+        reject(exports.MSG.cellNotFound);
+    }
+    if (elementIds.length !== 1)
+        reject(exports.MSG.cellsNeedTable);
+    const tbls = ownTables(findElement(txn, elementIds[0]).ref.el);
+    if (!tbls.length)
+        reject(exports.MSG.cellsNeedTable);
+    for (const tbl of tbls) {
+        const nCols = (0, xml_1.kidsNamed)((0, xml_1.kid)(tbl, 'a:tblGrid'), 'a:gridCol').length;
+        if (rowEnd >= (0, xml_1.kidsNamed)(tbl, 'a:tr').length || colEnd >= nCols)
+            reject(exports.MSG.cellNotFound);
+    }
+    return (c) => c.row >= row && c.row <= rowEnd && c.col >= col && c.col <= colEnd;
+}
 function isHiddenCell(tc) {
     return (0, xml_1.boolAttr)(tc, 'hMerge') === true || (0, xml_1.boolAttr)(tc, 'vMerge') === true;
 }
@@ -503,11 +529,14 @@ function styleTxBody(txBody, style) {
 }
 /** 図形（グループなら中の図形）と表（すべてのセル）のテキストに書式を当てる。 */
 function setTextStyle(txn, op) {
+    const inRange = cellRangeFilter(txn, op.elementIds, op.cells);
     for (const id of op.elementIds) {
         const f = findElement(txn, id);
         for (const sp of textShapes(f.ref.el))
             styleTxBody((0, xml_1.kid)(sp, 'p:txBody'), op.style);
         for (const c of tableCells(f.ref.el)) {
+            if (inRange && !inRange(c))
+                continue;
             const tx = (0, xml_1.kid)(c.tc, 'a:txBody');
             if (tx)
                 styleTxBody(tx, op.style);
@@ -519,6 +548,7 @@ function setParagraphStyle(txn, op) {
     (0, paragraph_1.validateParagraphProps)(props);
     if (!(0, paragraph_1.hasParagraphProps)(props))
         return;
+    const inRange = cellRangeFilter(txn, op.elementIds, op.cells);
     const ctxs = new Map();
     const apply = (doc, txBody, chain) => {
         for (const p of (0, xml_1.kidsNamed)(txBody, 'a:p')) {
@@ -535,6 +565,8 @@ function setParagraphStyle(txn, op) {
             apply(f.doc, (0, xml_1.kid)(sp, 'p:txBody'), (0, inherit_1.textChain)(ctx, sp, (0, inherit_1.phSources)(ctx, sp, 'slide'), 'slide'));
         }
         for (const c of tableCells(f.ref.el)) {
+            if (inRange && !inRange(c))
+                continue;
             apply(f.doc, (0, xml_1.kid)(c.tc, 'a:txBody'), (0, parse_1.tableCellChain)(ctx, c.tbl, c.row, c.col));
         }
     }
@@ -584,8 +616,20 @@ function paintTargets(el, forLine) {
 function setFill(txn, op) {
     if (op.fill.type === 'image')
         reject(exports.MSG.imageFill);
+    const inRange = cellRangeFilter(txn, op.elementIds, op.cells);
     for (const id of op.elementIds) {
         const f = findElement(txn, id);
+        if (ownTables(f.ref.el).length) {
+            // 表：セルの塗り（a:tcPr）。結合で隠れたセルにも書き、結合を解除しても同じ色になるようにする
+            for (const c of tableCells(f.ref.el)) {
+                if (inRange && !inRange(c))
+                    continue;
+                const tcPr = (0, xml_1.kid)(c.tc, 'a:tcPr') ?? (0, xml_1.insertChildInOrder)(c.tc, (0, xml_1.create)(f.doc, 'a:tcPr'));
+                (0, xml_1.removeKids)(tcPr, FILLS);
+                (0, xml_1.insertChildInOrder)(tcPr, fillEl(f.doc, op.fill));
+            }
+            continue;
+        }
         for (const t of paintTargets(f.ref.el, false)) {
             const spPr = (0, xml_1.ensureKid)(t, 'p:spPr');
             (0, xml_1.removeKids)(spPr, FILLS);
