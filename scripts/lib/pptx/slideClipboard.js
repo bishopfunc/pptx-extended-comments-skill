@@ -10,6 +10,7 @@ const creationIds_1 = require("./creationIds.js");
 const elements_1 = require("./elements.js");
 const inherit_1 = require("./inherit.js");
 const layouts_1 = require("./layouts.js");
+const pasteStyle_1 = require("./pasteStyle.js");
 const package_1 = require("./package.js");
 const parse_1 = require("./parse.js");
 const slides_1 = require("./slides.js");
@@ -22,6 +23,12 @@ function layoutName(txn, layoutPath) {
     if (!layoutPath || !txn.has(layoutPath))
         return undefined;
     return (0, xml_1.attr)((0, xml_1.kid)((0, package_1.rootEl)(txn.dom(layoutPath)), 'p:cSld'), 'name');
+}
+/** レイアウトの種類（p:sldLayout@type。書かれていなければ OOXML の既定の cust）。 */
+function layoutType(txn, layoutPath) {
+    if (!layoutPath || !txn.has(layoutPath))
+        return undefined;
+    return (0, xml_1.attr)((0, package_1.rootEl)(txn.dom(layoutPath)), 'type') ?? 'cust';
 }
 /** spTree の直下のプレースホルダーのうち、a:xfrm を持たないもの。 */
 function inheritingPlaceholders(root) {
@@ -37,6 +44,9 @@ function copySlides(txn, slideIds) {
         (0, edit_1.findSlide)(txn, id);
     const wanted = new Set(slideIds);
     const payload = { slides: [], parts: {} };
+    // 別のファイルに貼ったとき、プレースホルダー以外の図形が継承していた文字の書式と、表スタイルを持ち込むため（ADR-0035）
+    const textBases = [];
+    const tableStyles = {};
     for (const s of pres.slides.filter((x) => wanted.has(x.id))) {
         const root = (0, package_1.rootEl)(txn.dom(s.path));
         const rels = (0, package_1.readRels)(txn, s.path);
@@ -58,6 +68,11 @@ function copySlides(txn, slideIds) {
         const ln = layoutName(txn, lp);
         if (ln !== undefined)
             item.layout.name = ln;
+        const lt = layoutType(txn, lp);
+        if (lt !== undefined)
+            item.layout.type = lt;
+        textBases.push((0, pasteStyle_1.captureTextBases)(txn, s.path, (0, elements_1.spTreeOf)(root), false));
+        (0, pasteStyle_1.collectTableStyles)(txn, root, tableStyles);
         const ctx = (0, inherit_1.buildSlideCtx)(txn, s.path);
         for (const el of inheritingPlaceholders(root)) {
             const cid = (0, xml_1.attr)((0, inherit_1.cNvPrOf)(el), 'id');
@@ -71,18 +86,26 @@ function copySlides(txn, slideIds) {
         }
         payload.slides.push(item);
     }
+    payload.crossFile = { textBases, ...(Object.keys(tableStyles).length ? { tableStyles } : {}) };
     return payload;
 }
 /**
- * 貼り付け先のレイアウト：同じパスで同じ名前 → 同じ名前 → 同じパス → 最初のレイアウト。
+ * 貼り付け先のレイアウト（ADR-0035）：同じパスで同じ名前 → 同じ名前 → 同じ種類（cust は除く）→ 名前のないレイアウトなら同じパス
+ * → 空白（blank）→ 最初のレイアウト。別のファイルでは、同じパスでも名前が違えば別のレイアウトなので、パスだけでは選ばない。
  * exact は、同じパスで同じ名前のレイアウトが見つかったか（見つからなければプレースホルダーの位置を書き込む）。
+ * sameName は、同じ名前のレイアウトを使ったか（使わなければ、どれにしたかを通知する）。
  */
 function pickLayout(txn, layouts, fallback, src) {
     const srcPath = typeof src.path === 'string' && layouts.includes(src.path) ? src.path : undefined;
     if (srcPath && (src.name === undefined || layoutName(txn, srcPath) === src.name))
-        return { path: srcPath, exact: true };
-    const byName = src.name !== undefined ? layouts.find((l) => layoutName(txn, l) === src.name) : undefined;
-    return { path: byName ?? srcPath ?? fallback ?? layouts[0], exact: false };
+        return { path: srcPath, exact: true, sameName: true };
+    const byName = typeof src.name === 'string' ? layouts.find((l) => layoutName(txn, l) === src.name) : undefined;
+    if (byName)
+        return { path: byName, exact: false, sameName: true };
+    const type = typeof src.type === 'string' && src.type !== 'cust' ? src.type : undefined;
+    const byType = type ? layouts.find((l) => layoutType(txn, l) === type) : undefined;
+    const blank = layouts.find((l) => layoutType(txn, l) === 'blank');
+    return { path: byType ?? (src.name === undefined ? srcPath : undefined) ?? blank ?? fallback ?? layouts[0], exact: false, sameName: false };
 }
 /**
  * コピーしたスライドを afterSlideId の後ろ（null なら先頭）に、コピーした順で新しいパーツとして作る。
@@ -103,7 +126,9 @@ function pasteSlides(txn, op, clip) {
     const fallbackLayout = (0, slides_1.firstLayout)(txn, pres);
     const resolvePart = (0, edit_1.partResolver)(txn, clip.parts);
     let first;
-    for (const item of clip.slides) {
+    /** 同じ名前のレイアウトがなく、別のレイアウトにしたもの（コピー元の名前 → 使ったレイアウトの名前）。 */
+    const replaced = new Map();
+    for (const [index, item] of clip.slides.entries()) {
         const layout = pickLayout(txn, layouts, fallbackLayout, item.layout);
         if (!layout.path || !txn.has(layout.path))
             (0, edit_1.reject)(slides_1.SLIDE_MSG.noLayout);
@@ -148,13 +173,23 @@ function pasteSlides(txn, op, clip) {
                     (0, edit_1.writeXfrm)(el, x, false);
             }
         }
+        // 別のファイルから貼ったとき（同じファイルなら PptxDoc.apply が textBases を外す）：プレースホルダー以外の図形が継承していた
+        // 文字の書式を持ち込む（ADR-0035）
+        (0, pasteStyle_1.applyTextBases)(txn, slidePath, (0, elements_1.spTreeOf)(root), clip.crossFile?.textBases?.[index]);
+        if (!layout.sameName && typeof item.layout.name === 'string' && !replaced.has(item.layout.name)) {
+            replaced.set(item.layout.name, layoutName(txn, layout.path) ?? '');
+        }
         const newId = (0, slides_1.registerSlide)(txn, pres, slidePath, afterId);
         if (typeof item.notes === 'string' && item.notes !== '')
             (0, slides_1.writeNotes)(txn, slidePath, item.notes);
         first ??= newId;
         afterId = newId;
     }
-    return { changes: [], selectSlide: first };
+    (0, pasteStyle_1.ensureTableStyles)(txn, clip.crossFile?.tableStyles);
+    const notice = replaced.size
+        ? `貼り付け先に同じ名前のレイアウトがないため、${[...replaced].map(([from, to]) => `「${from}」の代わりに「${to || '名前のないレイアウト'}」`).join('、')}を使いました`
+        : undefined;
+    return { changes: [], selectSlide: first, ...(notice ? { notice } : {}) };
 }
 function applySlideClipboardOp(txn, op, clip) {
     if (op.type === 'pasteSlides')

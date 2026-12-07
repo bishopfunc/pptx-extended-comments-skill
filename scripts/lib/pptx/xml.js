@@ -21,6 +21,7 @@ exports.removeKids = removeKids;
 exports.textOf = textOf;
 exports.fragment = fragment;
 exports.importClean = importClean;
+exports.childOrder = childOrder;
 exports.insertChildInOrder = insertChildInOrder;
 exports.ensureKid = ensureKid;
 exports.checkChildOrder = checkChildOrder;
@@ -35,6 +36,7 @@ exports.emuInt = emuInt;
 exports.stripInvalidXml = stripInvalidXml;
 // 名前空間、DOM ヘルパー、子要素の順序表（設計書 7 章「書き込みの原則」）。
 const xmldom_1 = require("../../vendor/xmldom.js");
+const own_1 = require("../shared/own.js");
 exports.NS = {
     gssc: 'urn:google-slides-sync:comment-images:v1',
     a: 'http://schemas.openxmlformats.org/drawingml/2006/main',
@@ -391,6 +393,13 @@ function tableKey(el) {
     if (!prefix)
         return undefined;
     return `${prefix}:${el.localName}`;
+}
+/**
+ * 子要素の並びの表（a:pPr、a:defRPr、a:bodyPr など）。表の 1 項目は、同じ位置に 1 つだけ置ける要素の組
+ * （塗りの a:noFill / a:solidFill など）。表がなければ undefined。
+ */
+function childOrder(qname) {
+    return (0, own_1.own)(ORDER_TABLES, qname);
 }
 function rankIn(table, el) {
     for (let i = 0; i < table.length; i++)

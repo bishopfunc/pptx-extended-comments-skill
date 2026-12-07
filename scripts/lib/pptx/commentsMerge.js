@@ -65,8 +65,9 @@ function threadChanged(b, x) {
 }
 /**
  * base → disk のコメントの変化を、local（エディタの内容）に 3 者マージする。
+ * slideIdMap は、ディスクで足したスライドをエディタに取り込むときに振り直した ID（ディスクの p:sldId@id → エディタの p:sldId@id。ADR-0034）。
  */
-function mergeComments(txn, base, disk) {
+function mergeComments(txn, base, disk, slideIdMap = new Map()) {
     const before = (0, commentsSummary_1.commentSnapshot)(commentTexts(txn));
     const B = threadsOf(base);
     const L = threadsOf(txn);
@@ -113,7 +114,7 @@ function mergeComments(txn, base, disk) {
             // ディスク側で足した、またはエディタ側で消したがディスク側で変えた
             if (b && !threadChanged(b.cm, d.cm))
                 continue;
-            const slide = localSlides.get(d.slideId);
+            const slide = localSlides.get(slideIdMap.get(d.slideId) ?? d.slideId);
             if (!slide) {
                 report.droppedForDeletedSlides++;
                 continue;

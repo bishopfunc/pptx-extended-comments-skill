@@ -1,7 +1,10 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.MEDIUM_STYLE_2_ACCENT_1 = void 0;
+exports.tableStylesPath = tableStylesPath;
 exports.findTableStyle = findTableStyle;
+exports.hasTableStyle = hasTableStyle;
+exports.customTableStyleXml = customTableStyleXml;
 exports.tableFlags = tableFlags;
 exports.resolveCellStyle = resolveCellStyle;
 // 表のスタイル（ppt/tableStyles.xml の a:tblStyle と組み込みスタイル）をセルごとに解決する（設計書 7 章「表」）。
@@ -70,6 +73,24 @@ function findTableStyle(r, tblPr) {
             return found;
     }
     return builtinStyle(id.toUpperCase());
+}
+/** tableStyles.xml に書かれた表スタイル（styleId は大文字・小文字を区別しない）。 */
+function fileTableStyle(r, id) {
+    const p = tableStylesPath(r);
+    if (!p)
+        return undefined;
+    return (0, xml_1.kids)((0, package_1.rootEl)(r.dom(p))).find((k) => (0, xml_1.is)(k, 'a:tblStyle') && (0, xml_1.attr)(k, 'styleId')?.toUpperCase() === id.toUpperCase());
+}
+/** 表スタイルの定義が、このファイルの tableStyles.xml か組み込みスタイルにあるか（別のファイルへの貼り付け。ADR-0035）。 */
+function hasTableStyle(r, id) {
+    return !!fileTableStyle(r, id) || !!builtinStyle(id.toUpperCase());
+}
+/** tableStyles.xml にだけある表スタイルの XML（組み込みスタイルと同じ ID なら undefined。貼り付け先でも組み込みで解決される）。 */
+function customTableStyleXml(r, id) {
+    if (builtinStyle(id.toUpperCase()))
+        return undefined;
+    const el = fileTableStyle(r, id);
+    return el ? (0, xml_1.serializeXml)(el) : undefined;
 }
 function tableFlags(tblPr) {
     const on = (n) => {

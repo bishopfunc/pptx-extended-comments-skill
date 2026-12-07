@@ -6,6 +6,9 @@ exports.shapeXml = shapeXml;
 exports.textBoxXml = textBoxXml;
 exports.lineXml = lineXml;
 exports.pictureXml = pictureXml;
+exports.videoXml = videoXml;
+exports.videoTimingXml = videoTimingXml;
+exports.emptyTimingXml = emptyTimingXml;
 exports.emptySlideXml = emptySlideXml;
 exports.placeholderSpXml = placeholderSpXml;
 exports.notesBodyXml = notesBodyXml;
@@ -62,6 +65,29 @@ function pictureXml(id, name, rId, x) {
     return (`<p:pic ${NSDECL}><p:nvPicPr><p:cNvPr id="${id}" name="${esc(name)}"/><p:cNvPicPr><a:picLocks noChangeAspect="1"/></p:cNvPicPr><p:nvPr/></p:nvPicPr>` +
         `<p:blipFill><a:blip r:embed="${rId}"/><a:stretch><a:fillRect/></a:stretch></p:blipFill>` +
         `<p:spPr>${xfrmXml(x)}<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>`);
+}
+/**
+ * 動画の p:pic（設計書 7 章「動画の追加」、ADR-0033）。PowerPoint と python-pptx が書く形にそろえる。
+ * a:videoFile の r:link は video の関係、p14:media の r:embed は media の関係（どちらも同じ ppt/media の動画を指す）、
+ * a:blip の r:embed は表紙の画像。a:hlinkClick の r:id="" と ppaction://media は、クリックで再生する動作の印。
+ */
+function videoXml(id, name, ids, x) {
+    return (`<p:pic ${NSDECL}><p:nvPicPr><p:cNvPr id="${id}" name="${esc(name)}"><a:hlinkClick r:id="" action="ppaction://media"/></p:cNvPr>` +
+        `<p:cNvPicPr><a:picLocks noChangeAspect="1"/></p:cNvPicPr>` +
+        `<p:nvPr><a:videoFile r:link="${ids.video}"/><p:extLst><p:ext uri="{DAA4B4D4-6D71-4841-9C94-3DE7FCFB9230}">` +
+        `<p14:media xmlns:p14="${xml_1.NS.p14}" r:embed="${ids.media}"/></p:ext></p:extLst></p:nvPr></p:nvPicPr>` +
+        `<p:blipFill><a:blip r:embed="${ids.poster}"/><a:stretch><a:fillRect/></a:stretch></p:blipFill>` +
+        `<p:spPr>${xfrmXml(x)}<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>`);
+}
+/** 動画の再生の時間軸（p:timing の tmRoot の子に足す p:video）。python-pptx と同じ形。 */
+function videoTimingXml(cTnId, spid) {
+    return (`<p:video xmlns:p="${xml_1.NS.p}"><p:cMediaNode vol="80000"><p:cTn id="${cTnId}" fill="hold" display="0">` +
+        `<p:stCondLst><p:cond delay="indefinite"/></p:stCondLst></p:cTn>` +
+        `<p:tgtEl><p:spTgt spid="${spid}"/></p:tgtEl></p:cMediaNode></p:video>`);
+}
+/** 時間軸のない slide に足す p:timing（tmRoot の子は空）。 */
+function emptyTimingXml() {
+    return `<p:timing xmlns:p="${xml_1.NS.p}"><p:tnLst><p:par><p:cTn id="1" dur="indefinite" restart="never" nodeType="tmRoot"><p:childTnLst/></p:cTn></p:par></p:tnLst></p:timing>`;
 }
 function emptySlideXml() {
     return (`${XML_DECL}<p:sld ${NSDECL}><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>` +

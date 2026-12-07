@@ -1,12 +1,14 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.PptxDoc = exports.OpRejectedError = void 0;
+exports.PptxDoc = exports.ExternalMergeUnsupported = exports.OpRejectedError = void 0;
+const video_1 = require("../shared/video.js");
 const arrange_1 = require("./arrange.js");
 const commentOps_1 = require("./commentOps.js");
 const comments_1 = require("./comments.js");
 const elements_1 = require("./elements.js");
 const inherit_1 = require("./inherit.js");
 const commentsMerge_1 = require("./commentsMerge.js");
+const externalMerge_1 = require("./externalMerge.js");
 const edit_1 = require("./edit.js");
 const contentHash_1 = require("./contentHash.js");
 const integrity_1 = require("./integrity.js");
@@ -18,9 +20,13 @@ const tableOps_1 = require("./tableOps.js");
 const types_1 = require("./types.js");
 var types_2 = require("./types.js");
 Object.defineProperty(exports, "OpRejectedError", { enumerable: true, get: function () { return types_2.OpRejectedError; } });
+var externalMerge_2 = require("./externalMerge.js");
+Object.defineProperty(exports, "ExternalMergeUnsupported", { enumerable: true, get: function () { return externalMerge_2.ExternalMergeUnsupported; } });
 class PptxDoc {
     pkg;
     modelCache;
+    /** コピーの出どころ（このインスタンスごとの乱数）。同じファイルへの貼り付けでは、継承していた書式を書き込まない（ADR-0035）。 */
+    origin = randomOrigin();
     constructor(pkg) {
         this.pkg = pkg;
     }
@@ -58,11 +64,11 @@ class PptxDoc {
             // テキストの編集では、同じ図形への文字の範囲のコメントの位置を付け替える（同じ undo の単位に入れる）
             const anchors = (0, commentOps_1.captureTextAnchors)(txn, op);
             const res = (0, commentOps_1.applyCommentOp)(txn, op, ctx) ??
-                (0, edit_1.applyElementOp)(txn, op, ctx?.clipboard) ??
+                (0, edit_1.applyElementOp)(txn, op, this.forPaste(ctx?.clipboard)) ??
                 (0, arrange_1.applyArrangeOp)(txn, op) ??
                 (0, slides_1.applySlideOp)(txn, op) ??
                 (0, tableOps_1.applyTableOp)(txn, op) ??
-                (0, slideClipboard_1.applySlideClipboardOp)(txn, op, ctx?.slideClipboard);
+                (0, slideClipboard_1.applySlideClipboardOp)(txn, op, this.forPaste(ctx?.slideClipboard));
             if (!res)
                 throw new types_1.OpRejectedError('未対応の編集操作です');
             (0, commentOps_1.shiftTextAnchors)(txn, anchors);
@@ -74,6 +80,8 @@ class PptxDoc {
                 out.selectSlide = res.selectSlide;
             if (res.comment)
                 out.comment = res.comment;
+            if (res.notice)
+                out.notice = res.notice;
             return out;
         }
         catch (e) {
@@ -89,7 +97,9 @@ class PptxDoc {
     copyElements(elementIds) {
         const txn = new package_1.Txn(this.pkg);
         try {
-            return (0, edit_1.copyElements)(txn, elementIds);
+            const payload = (0, edit_1.copyElements)(txn, elementIds);
+            payload.crossFile = { ...payload.crossFile, origin: this.origin };
+            return payload;
         }
         finally {
             txn.rollback();
@@ -98,11 +108,20 @@ class PptxDoc {
     copySlides(slideIds) {
         const txn = new package_1.Txn(this.pkg);
         try {
-            return (0, slideClipboard_1.copySlides)(txn, slideIds);
+            const payload = (0, slideClipboard_1.copySlides)(txn, slideIds);
+            payload.crossFile = { ...payload.crossFile, origin: this.origin };
+            return payload;
         }
         finally {
             txn.rollback();
         }
+    }
+    /** 同じインスタンスでコピーしたものなら、継承していた書式（textBases）を外す（貼り付け先でも同じ書式を継承するため）。 */
+    forPaste(clip) {
+        if (!clip?.crossFile || clip.crossFile.origin !== this.origin)
+            return clip;
+        const { textBases: _drop, ...rest } = clip.crossFile;
+        return { ...clip, crossFile: rest };
     }
     checkIntegrity() {
         return (0, integrity_1.checkIntegrity)(this.pkg);
@@ -120,6 +139,35 @@ class PptxDoc {
         try {
             const report = (0, commentsMerge_1.mergeComments)(txn, b, d);
             return { changes: txn.commit(), ...report };
+        }
+        catch (e) {
+            txn.rollback();
+            throw e;
+        }
+    }
+    /**
+     * ディスク上の変更を取り込む（ADR-0034）。スライドの中身を mergeContent で、続けてコメントを mergeComments でマージする。
+     * choices がなく衝突があれば、何も変えずに衝突の一覧だけを返す（pending）。取り込めなければ ExternalMergeUnsupported を投げ、何も変えない。
+     */
+    async mergeExternal(base, disk, choices) {
+        const [b, d] = await Promise.all([package_1.Package.load(base), package_1.Package.load(disk)]);
+        const txn = new package_1.Txn(this.pkg);
+        try {
+            const content = (0, externalMerge_1.mergeContent)(txn, b, d, choices);
+            if (content.conflicts.length && !choices) {
+                txn.rollback();
+                return { changes: [], conflicts: content.conflicts, pending: true, summary: (0, externalMerge_1.summarizeContentMerge)(content.counts), droppedForDeletedSlides: 0 };
+            }
+            const comments = (0, commentsMerge_1.mergeComments)(txn, b, d, content.slideIdMap);
+            const summary = (0, externalMerge_1.summarizeContentMerge)(content.counts);
+            return {
+                changes: txn.commit(),
+                conflicts: content.conflicts,
+                pending: false,
+                ...(summary ? { summary } : {}),
+                ...(comments.summary ? { commentSummary: comments.summary } : {}),
+                droppedForDeletedSlides: comments.droppedForDeletedSlides,
+            };
         }
         catch (e) {
             txn.rollback();
@@ -147,6 +195,28 @@ class PptxDoc {
         const ref = root ? (0, elements_1.indexElements)((0, elements_1.spTreeOf)(root)).find((x) => x.key === parsed.key) : undefined;
         return ref ? (0, comments_1.shapeText)(ref.el) : undefined;
     }
+    /**
+     * 再生する動画のパーツの中身（設計書 9 章「動画の再生」、ADR-0036）。Webview から来たパスは、今の内容のどこかの動画の要素の
+     * videoPath と同じときだけ受け付ける（ほかのパーツ、パスを抜ける名前、実在しないパーツは読まない）。
+     * Webview が読めない形式と、maxBytes を超えるものは、理由（日本語）を返す。
+     */
+    videoPart(partPath, maxBytes = video_1.VIDEO_PLAY_MAX_BYTES) {
+        if (typeof partPath !== 'string' || partPath.length > 1024)
+            return { error: '動画の指定が正しくありません' };
+        const deck = this.toModel();
+        const isVideo = (el) => el.kind === 'group' ? el.children.some(isVideo) : el.kind === 'picture' && el.video === true && el.videoPath === partPath;
+        if (!deck.slides.some((s) => s.elements.some(isVideo) || s.inherited.some(isVideo)))
+            return { error: '動画が見つかりません' };
+        const mime = (0, video_1.videoPartMime)(partPath);
+        if (!(0, video_1.mayPlayInWebview)(mime))
+            return { error: video_1.VIDEO_UNPLAYABLE_MESSAGE };
+        const data = this.pkg.bytes(partPath);
+        if (!data)
+            return { error: '動画が見つかりません' };
+        if (data.byteLength > maxBytes)
+            return { error: `動画が大きすぎるため、ここでは再生できません（${Math.round(maxBytes / 1024 / 1024)} MB まで）` };
+        return { data, mime };
+    }
     /** テスト・デバッグ用：パーツの中身。 */
     part(path) {
         return this.pkg.get(path);
@@ -157,3 +227,6 @@ class PptxDoc {
     }
 }
 exports.PptxDoc = PptxDoc;
+function randomOrigin() {
+    return Math.random().toString(36).slice(2) + Date.now().toString(36);
+}

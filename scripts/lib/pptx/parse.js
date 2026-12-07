@@ -14,6 +14,7 @@ exports.readNotes = readNotes;
 exports.resolvedOwnXfrm = resolvedOwnXfrm;
 const elements_1 = require("./elements.js");
 const zipLimits_1 = require("./zipLimits.js");
+const driveVideoLink_1 = require("./driveVideoLink.js");
 const inherit_1 = require("./inherit.js");
 const layouts_1 = require("./layouts.js");
 const package_1 = require("./package.js");
@@ -21,6 +22,8 @@ const tableStyle_1 = require("./tableStyle.js");
 const theme_1 = require("./theme.js");
 const xml_1 = require("./xml.js");
 const own_1 = require("../shared/own.js");
+const video_1 = require("../shared/video.js");
+const videoTiming_1 = require("./videoTiming.js");
 exports.DISPLAYABLE_MIME = {
     png: 'image/png',
     jpg: 'image/jpeg',
@@ -105,6 +108,34 @@ function parseTree(ctx, root, part, owner, idPrefix, skipPh) {
     return out;
 }
 const NO_CAPS = { move: false, resize: false, rotate: false, editText: false };
+/**
+ * 動画のパーツ（ADR-0036）。p14:media を先に見て、なければ a:videoFile か a:quickTimeFile の r:link を見る。
+ * 関係の行き先が外部なら videoLinked、パッケージにないパーツなら何も付けない（再生の印は出すが再生しない）。
+ * slideEl はスライドの図形のときだけ渡し、p:timing の自動再生を読む。
+ */
+function videoSource(r, part, nvPr, slideEl, cNvPr) {
+    const p14 = (0, xml_1.kidsNamed)((0, xml_1.kid)(nvPr, 'p:extLst'), 'p:ext')
+        .map((x) => (0, xml_1.kid)(x, 'p14:media'))
+        .find((x) => !!x);
+    const file = (0, xml_1.kid)(nvPr, 'a:videoFile') ?? (0, xml_1.kid)(nvPr, 'a:quickTimeFile');
+    const ids = [(0, xml_1.attr)(p14, 'r:embed'), (0, xml_1.attr)(p14, 'r:link'), (0, xml_1.attr)(file, 'r:link'), (0, xml_1.attr)(file, 'r:embed')].filter((x) => !!x);
+    const rels = ids.map((id) => (0, package_1.relById)(r, part, id)).filter((x) => !!x);
+    const internal = rels.find((x) => !x.external && r.has(x.target));
+    const out = {};
+    if (internal) {
+        out.videoPath = internal.target;
+        out.videoMime = (0, video_1.videoPartMime)(internal.target);
+    }
+    else if (rels.some((x) => x.external)) {
+        out.videoLinked = true;
+    }
+    // DOM は編集でその場で書き換わる（ADR-0004）ので、p:timing の読み取りは覚えておかず、動画ごとに読む（動画の数は少ない）
+    const doc = slideEl?.ownerDocument;
+    const spid = (0, xml_1.attr)(cNvPr, 'id');
+    if (doc && spid && (0, videoTiming_1.autoplaySpids)((0, package_1.rootEl)(doc)).has(spid))
+        out.videoAutoplay = true;
+    return out;
+}
 function parseElement(ctx, ref, byEl, part, owner, idPrefix, inherited, groupFill) {
     const el = ref.el;
     const cNvPr = (0, inherit_1.cNvPrOf)(el);
@@ -163,7 +194,13 @@ function parseElement(ctx, ref, byEl, part, owner, idPrefix, inherited, groupFil
         const link = (0, xml_1.attr)(blip, 'r:link');
         const rel = embed ? (0, package_1.relById)(ctx.r, part, embed) : undefined;
         const media = rel && !rel.external ? rel.target : undefined;
+        const nvPr = (0, xml_1.path)(el, 'p:nvPicPr/p:nvPr');
+        // Google の書き出しのドライブの動画（リンク付きの画像。ADR-0037）。埋め込み動画は a:videoFile の外部でない関係なので当たらない
+        const driveVideoId = (0, driveVideoLink_1.driveVideoIdOfPic)(ctx.r, part, el);
+        const video = !driveVideoId && !!((0, xml_1.kid)(nvPr, 'a:videoFile') ?? (0, xml_1.kid)(nvPr, 'a:quickTimeFile'));
         if (!media || !displayableMime(media) || !ctx.r.has(media)) {
+            if (video)
+                return { ...base, kind: 'unsupported', label: '動画', capabilities: caps(false, false) };
             const ext = media ? (0, package_1.extname)(media).toUpperCase() : link ? 'リンク' : '不明';
             return { ...base, kind: 'unsupported', label: `画像（${ext}）`, capabilities: caps(false, false) };
         }
@@ -177,6 +214,8 @@ function parseElement(ctx, ref, byEl, part, owner, idPrefix, inherited, groupFil
             mediaPath: media,
             ...(crop && (crop.l || crop.t || crop.r || crop.b) ? { crop } : {}),
             line: shapeLine(ctx, el, src),
+            ...(video ? { video: true, ...videoSource(ctx.r, part, nvPr, owner === 'slide' ? el : undefined, cNvPr) } : {}),
+            ...(driveVideoId ? { driveVideoId } : {}),
             capabilities: caps(false),
         };
     }

@@ -154,6 +154,7 @@ function checkIntegrity(r) {
     }
     return issues;
 }
+const HLINKS = new Set(['a:hlinkClick', 'a:hlinkHover', 'a:hlinkMouseOver']);
 /** パーツの XML の中の、関係 ID の属性（r:id、r:embed など）がすべて、そのパーツの関係にあるか。 */
 function checkRIdRefs(r, root, part, add) {
     const rels = (0, package_1.readRels)(r, part);
@@ -169,6 +170,9 @@ function checkRIdRefs(r, root, part, add) {
         for (let i = 0; i < e.attributes.length; i++) {
             const a = e.attributes.item(i);
             if (a.namespaceURI !== xml_1.NS.r || ids.has(a.value))
+                continue;
+            // 動作だけのハイパーリンク（PowerPoint が動画と音声に書く <a:hlinkClick r:id="" action="ppaction://media"/> など）は、関係を指さない
+            if (a.value === '' && HLINKS.has(e.tagName))
                 continue;
             const key = `${e.tagName} ${a.name}=${a.value}`;
             if (seen.has(key))

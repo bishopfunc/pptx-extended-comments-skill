@@ -1,6 +1,6 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.COPY_PART_TYPES = exports.EXT_CONTENT_TYPE = exports.MSG = void 0;
+exports.COPY_PART_TYPES = exports.REL_MEDIA = exports.REL_VIDEO = exports.EXT_CONTENT_TYPE = exports.MSG = void 0;
 exports.reject = reject;
 exports.findSlide = findSlide;
 exports.findElement = findElement;
@@ -18,7 +18,9 @@ exports.isHiddenCell = isHiddenCell;
 exports.ensureCellTxBody = ensureCellTxBody;
 exports.textShapes = textShapes;
 exports.nextMediaPath = nextMediaPath;
+exports.addVideoTiming = addVideoTiming;
 exports.cleanTiming = cleanTiming;
+exports.pruneRels = pruneRels;
 exports.rAttrs = rAttrs;
 exports.copyElements = copyElements;
 exports.removeRAttr = removeRAttr;
@@ -27,6 +29,7 @@ exports.partResolver = partResolver;
 exports.normalizeCrop = normalizeCrop;
 exports.applyElementOp = applyElementOp;
 const own_1 = require("../shared/own.js");
+const video_1 = require("../shared/video.js");
 const creationIds_1 = require("./creationIds.js");
 const elements_1 = require("./elements.js");
 const inherit_1 = require("./inherit.js");
@@ -34,6 +37,7 @@ const paragraph_1 = require("./paragraph.js");
 const package_1 = require("./package.js");
 const parse_1 = require("./parse.js");
 const templates_1 = require("./templates.js");
+const pasteStyle_1 = require("./pasteStyle.js");
 const types_1 = require("./types.js");
 const xml_1 = require("./xml.js");
 const FILLS = ['a:noFill', 'a:solidFill', 'a:gradFill', 'a:blipFill', 'a:pattFill', 'a:grpFill'];
@@ -54,6 +58,10 @@ exports.MSG = {
     badImage: '画像の形式に対応していません（png、jpeg、gif のみ）',
     emptyImage: '画像のデータが空です',
     notPicture: 'この要素は画像ではないため、切り抜けません',
+    badVideo: '動画の形式に対応していません（mp4、mov のみ）',
+    emptyVideo: '動画のデータが空です',
+    videoTooLarge: `動画が大きすぎます（${video_1.VIDEO_MAX_LABEL} まで）`,
+    badPoster: '動画の表紙の画像が正しくありません（png、jpeg のみ）',
     badCrop: '切り抜きの範囲が正しくありません',
 };
 function reject(msg) {
@@ -749,6 +757,66 @@ function addImage(txn, op) {
     appendToTree(root, (0, xml_1.fragment)(doc, (0, templates_1.pictureXml)(id, `Picture ${id - 1}`, rId, op.xfrm)));
     return { changes: [], select: [`${op.slideId}:${id}`] };
 }
+exports.REL_VIDEO = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/video';
+exports.REL_MEDIA = 'http://schemas.microsoft.com/office/2007/relationships/media';
+/** png（89 50 4E 47）か jpeg（FF D8 FF）の先頭か。 */
+function posterMimeOk(mime, b) {
+    if (mime === 'image/png')
+        return b.length >= 8 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47;
+    if (mime === 'image/jpeg')
+        return b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff;
+    return false;
+}
+/**
+ * 動画を追加する（設計書 7 章「動画の追加」、ADR-0033）。
+ * 動画は ppt/media/media<N>.<ext>、表紙は ppt/media/image<N>.<ext> に置き、slide の rels に video・media・image の 3 つの関係を足す。
+ * p:timing の tmRoot の子に p:video を足す（PowerPoint のスライドショーで、クリックで再生できるように）。
+ */
+function addVideo(txn, op) {
+    const ext = (0, own_1.own)(video_1.VIDEO_EXT, op.mime);
+    if (!ext)
+        reject(exports.MSG.badVideo);
+    if (!op.data || op.data.length === 0)
+        reject(exports.MSG.emptyVideo);
+    if (op.data.length > video_1.VIDEO_MAX_BYTES)
+        reject(exports.MSG.videoTooLarge);
+    // 中身が宣言した形式と違えば受け付けない（拡張子だけ mp4 の別のファイルを、動画として pptx に入れないため）
+    if ((0, video_1.sniffVideo)(op.data) !== op.mime)
+        reject(exports.MSG.badVideo);
+    const poster = op.poster;
+    if (!poster || !poster.data || !posterMimeOk(poster.mime, poster.data))
+        reject(exports.MSG.badPoster);
+    const posterExt = IMAGE_EXT[poster.mime];
+    const s = findSlide(txn, op.slideId);
+    const media = nextMediaPath(txn, ext, 'media');
+    txn.put(media, new Uint8Array(op.data));
+    txn.ensureDefault(ext, op.mime);
+    const posterPath = nextMediaPath(txn, posterExt);
+    txn.put(posterPath, new Uint8Array(poster.data));
+    txn.ensureDefault(posterExt, poster.mime);
+    const media14 = txn.addRel(s.slidePath, exports.REL_MEDIA, media);
+    const video = txn.addRel(s.slidePath, exports.REL_VIDEO, media);
+    const posterId = txn.addRel(s.slidePath, package_1.REL.image, posterPath);
+    const doc = txn.edit(s.slidePath);
+    const root = (0, package_1.rootEl)(doc);
+    const id = (0, elements_1.nextShapeId)(root);
+    appendToTree(root, (0, xml_1.fragment)(doc, (0, templates_1.videoXml)(id, `Video ${id - 1}`, { video, media: media14, poster: posterId }, op.xfrm)));
+    addVideoTiming(doc, root, id);
+    return { changes: [], select: [`${op.slideId}:${id}`] };
+}
+/** p:timing の tmRoot の p:childTnLst に p:video を足す。p:timing がなければ作る。形の違う p:timing には足さない。 */
+function addVideoTiming(doc, root, spid) {
+    let timing = (0, xml_1.kid)(root, 'p:timing');
+    if (!timing)
+        timing = (0, xml_1.insertChildInOrder)(root, (0, xml_1.fragment)(doc, (0, templates_1.emptyTimingXml)()));
+    const lst = (0, xml_1.path)(timing, 'p:tnLst/p:par/p:cTn/p:childTnLst');
+    if (!lst)
+        return;
+    let max = 0;
+    for (const c of (0, xml_1.descendants)(timing, 'p:cTn'))
+        max = Math.max(max, Number((0, xml_1.attr)(c, 'id')) || 0);
+    lst.appendChild((0, xml_1.fragment)(doc, (0, templates_1.videoTimingXml)(max + 1, spid)));
+}
 // ---------------------------------------------------------------------------
 // 削除
 // ---------------------------------------------------------------------------
@@ -801,6 +869,12 @@ function cleanTiming(root, ids) {
         let effect;
         let innermost;
         for (let n = tgt.parentNode; n && n !== timing; n = n.parentNode) {
+            // 動画・音声の再生の時間軸（p:video / p:audio）は、その要素だけを取り除く。外側の p:par は tmRoot なので、
+            // そこまで上ると、ほかの図形のアニメーションまで消してしまう
+            if (!innermost && (0, xml_1.isAny)(n, ['p:video', 'p:audio'])) {
+                effect = n;
+                break;
+            }
             if ((0, xml_1.is)(n, 'p:par')) {
                 innermost ??= n;
                 if ((0, xml_1.attr)((0, xml_1.kid)(n, 'p:cTn'), 'presetClass') !== undefined) {
@@ -983,6 +1057,9 @@ exports.COPY_PART_TYPES = [
 ];
 function copyElements(txn, elementIds) {
     const payload = { xml: [], rels: [], parts: {} };
+    // 別のファイルに貼ったとき、継承していた文字の書式と表スタイルを持ち込むため（ADR-0035）
+    const textBases = [];
+    const tableStyles = {};
     const seenRel = new Set();
     for (const id of elementIds) {
         const f = findElement(txn, id);
@@ -994,6 +1071,8 @@ function copyElements(txn, elementIds) {
         const c = f.ref.el.cloneNode(true);
         ensureExplicitXfrm(ctx, f.ref.el, c);
         payload.xml.push((0, xml_1.serializeXml)(c));
+        textBases.push((0, pasteStyle_1.captureTextBases)(txn, f.slidePath, f.ref.el, true));
+        (0, pasteStyle_1.collectTableStyles)(txn, f.ref.el, tableStyles);
         const rels = (0, package_1.readRels)(txn, f.slidePath);
         for (const a of rAttrs(c)) {
             const rel = rels.find((x) => x.id === a.value);
@@ -1026,6 +1105,7 @@ function copyElements(txn, elementIds) {
             }
         }
     }
+    payload.crossFile = { textBases, ...(Object.keys(tableStyles).length ? { tableStyles } : {}) };
     // トランザクションは読み取りだけ（edit は呼んだが書き換えていない）
     return payload;
 }
@@ -1111,6 +1191,9 @@ function pasteElements(txn, op, clip) {
         if ((0, elements_1.containsForbidden)(el))
             reject(exports.MSG.forbiddenCopy);
         for (const a of rAttrs(el)) {
+            // 空の r:id（動画の a:hlinkClick の r:id="" など）は関係を指さないので、そのまま残す
+            if (a.value === '')
+                continue;
             let nid = relMap.get(a.value);
             if (nid === undefined) {
                 const rel = clip.rels.find((x) => x.rId === a.value);
@@ -1139,6 +1222,11 @@ function pasteElements(txn, op, clip) {
         appendToTree(root, c);
         select.push(`${op.slideId}:${ids[i]}`);
     });
+    // 別のファイルから貼ったとき（同じファイルなら PptxDoc.apply が textBases を外す）：継承していた書式と表スタイルを持ち込む（ADR-0035）
+    const bases = clip.crossFile?.textBases;
+    if (Array.isArray(bases) && bases.length === copies.length)
+        copies.forEach((c, i) => (0, pasteStyle_1.applyTextBases)(txn, s.slidePath, c, bases[i]));
+    (0, pasteStyle_1.ensureTableStyles)(txn, clip.crossFile?.tableStyles);
     return { changes: [], select };
 }
 function uniquePath(txn, p) {
@@ -1302,6 +1390,8 @@ function applyElementOp(txn, op, clip) {
             return addShape(txn, op);
         case 'addImage':
             return addImage(txn, op);
+        case 'addVideo':
+            return addVideo(txn, op);
         case 'deleteElements':
             deleteElements(txn, op);
             return { changes: [] };
