@@ -1,4 +1,4 @@
-# pptx-extended-comments-skill
+# pptx-extended-comments
 
 pptx のレビューコメントに画像を添付して、スライドの修正案や変更前後の比較を伝えるための、エージェント（Claude Code など）用のスキルです。
 添付した画像は、VS Code の拡張機能 [Google Slides Sync](https://github.com/bishopfunc/google_slides_sync_extension) のエディタで表示できます。
@@ -9,10 +9,10 @@ pptx のレビューコメントに画像を添付して、スライドの修正
 
 ```sh
 # すべてのプロジェクトで使う
-git clone https://github.com/bishopfunc/pptx-extended-comments-skill.git ~/.claude/skills/pptx-extended-comments
+git clone https://github.com/bishopfunc/pptx-extended-comments.git ~/.claude/skills/pptx-extended-comments
 
 # このプロジェクトだけで使う
-git clone https://github.com/bishopfunc/pptx-extended-comments-skill.git .claude/skills/pptx-extended-comments
+git clone https://github.com/bishopfunc/pptx-extended-comments.git .claude/skills/pptx-extended-comments
 ```
 
 更新するときは、クローンしたフォルダで `git pull` します。
